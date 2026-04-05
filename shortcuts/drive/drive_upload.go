@@ -4,10 +4,10 @@
 package drive
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,7 +19,7 @@ import (
 	"github.com/larksuite/cli/shortcuts/common"
 )
 
-const maxDriveUploadFileSize = 20 * 1024 * 1024 // 20MB
+const maxDriveUploadFileSize = 20 * 1024 * 1024 // 20MB — threshold for single-request upload_all
 
 var DriveUpload = common.Shortcut{
 	Service:     "drive",
@@ -29,7 +29,7 @@ var DriveUpload = common.Shortcut{
 	Scopes:      []string{"drive:file:upload"},
 	AuthTypes:   []string{"user", "bot"},
 	Flags: []common.Flag{
-		{Name: "file", Desc: "local file path (max 20MB)", Required: true},
+		{Name: "file", Desc: "local file path (large files use multipart upload)", Required: true},
 		{Name: "folder-token", Desc: "target folder token (default: root)"},
 		{Name: "name", Desc: "uploaded file name (default: local file name)"},
 	},
@@ -42,7 +42,7 @@ var DriveUpload = common.Shortcut{
 			fileName = filepath.Base(filePath)
 		}
 		return common.NewDryRunAPI().
-			Desc("multipart/form-data upload").
+			Desc("multipart/form-data upload (files >20MB use chunked upload)").
 			POST("/open-apis/drive/v1/files/upload_all").
 			Body(map[string]interface{}{
 				"file_name":   fileName,
@@ -72,14 +72,19 @@ var DriveUpload = common.Shortcut{
 			return output.ErrValidation("cannot read file: %s", err)
 		}
 		fileSize := info.Size()
-		if fileSize > maxDriveUploadFileSize {
-			return output.ErrValidation("file %.1fMB exceeds 20MB limit", float64(fileSize)/1024/1024)
+		fileSizeValue, err := driveUploadSizeValue(fileSize)
+		if err != nil {
+			return err
 		}
 
-		fmt.Fprintf(runtime.IO().ErrOut, "Uploading: %s (%s)\n", fileName, common.FormatSize(fileSize))
-
-		// Use SDK multipart upload
-		fileToken, err := uploadFileToDrive(ctx, runtime, filePath, fileName, folderToken, fileSize)
+		var fileToken string
+		if fileSize <= maxDriveUploadFileSize {
+			fmt.Fprintf(runtime.IO().ErrOut, "Uploading: %s (%s)\n", fileName, common.FormatSize(fileSize))
+			fileToken, err = uploadFileToDriveAll(runtime, filePath, fileName, folderToken, fileSize)
+		} else {
+			fmt.Fprintf(runtime.IO().ErrOut, "Uploading via multipart: %s (%s)\n", fileName, common.FormatSize(fileSize))
+			fileToken, err = uploadFileToDriveMultipart(runtime, filePath, fileName, folderToken, fileSizeValue)
+		}
 		if err != nil {
 			return err
 		}
@@ -93,14 +98,14 @@ var DriveUpload = common.Shortcut{
 	},
 }
 
-func uploadFileToDrive(ctx context.Context, runtime *common.RuntimeContext, filePath, fileName, folderToken string, fileSize int64) (string, error) {
+// uploadFileToDriveAll uploads a file ≤20MB in a single request.
+func uploadFileToDriveAll(runtime *common.RuntimeContext, filePath, fileName, folderToken string, fileSize int64) (string, error) {
 	f, err := os.Open(filePath)
 	if err != nil {
-		return "", err
+		return "", output.ErrValidation("cannot read file: %s", err)
 	}
 	defer f.Close()
 
-	// Build SDK Formdata
 	fd := larkcore.NewFormdata()
 	fd.AddField("file_name", fileName)
 	fd.AddField("parent_type", "explorer")
@@ -114,27 +119,117 @@ func uploadFileToDrive(ctx context.Context, runtime *common.RuntimeContext, file
 		Body:       fd,
 	}, larkcore.WithFileUpload())
 	if err != nil {
-		var exitErr *output.ExitError
-		if errors.As(err, &exitErr) {
+		return "", wrapDriveUploadRequestError(err, "upload failed")
+	}
+
+	data, err := parseDriveUploadResponse(apiResp, "upload failed")
+	if err != nil {
+		return "", err
+	}
+	return extractDriveUploadFileToken(data, "upload failed")
+}
+
+// uploadFileToDriveMultipart uploads a file >20MB using chunked upload:
+// upload_prepare → upload_part (×N) → upload_finish.
+func uploadFileToDriveMultipart(runtime *common.RuntimeContext, filePath, fileName, folderToken string, fileSize int) (string, error) {
+	session, err := prepareDriveFileUpload(runtime, fileName, folderToken, fileSize)
+	if err != nil {
+		return "", err
+	}
+
+	fmt.Fprintf(runtime.IO().ErrOut, "Multipart upload initialized: %d chunks x %s\n", session.BlockNum, common.FormatSize(int64(session.BlockSize)))
+
+	f, err := os.Open(filePath)
+	if err != nil {
+		return "", output.ErrValidation("cannot read file: %s", err)
+	}
+	defer f.Close()
+
+	buffer := make([]byte, session.BlockSize)
+	remaining := fileSize
+	uploadedBlocks := 0
+	for remaining > 0 {
+		chunkSize := session.BlockSize
+		if chunkSize > remaining {
+			chunkSize = remaining
+		}
+
+		n, readErr := io.ReadFull(f, buffer[:chunkSize])
+		if readErr != nil {
+			return "", output.ErrValidation("cannot read file: %s", readErr)
+		}
+
+		fmt.Fprintf(runtime.IO().ErrOut, "Uploading chunk %d/%d (%s)\n", uploadedBlocks+1, session.BlockNum, common.FormatSize(int64(n)))
+		if err = uploadDriveFilePart(runtime, session.UploadID, uploadedBlocks, buffer[:n]); err != nil {
 			return "", err
 		}
-		return "", output.ErrNetwork("upload failed: %v", err)
+
+		remaining -= n
+		uploadedBlocks++
 	}
 
-	var result map[string]interface{}
-	if err := json.Unmarshal(apiResp.RawBody, &result); err != nil {
-		return "", output.Errorf(output.ExitAPI, "api_error", "upload failed: invalid response JSON: %v", err)
+	if session.BlockNum > 0 && session.BlockNum != uploadedBlocks {
+		return "", output.Errorf(output.ExitAPI, "api_error", "upload prepare mismatch: expected %d blocks, uploaded %d", session.BlockNum, uploadedBlocks)
 	}
 
-	if larkCode := int(common.GetFloat(result, "code")); larkCode != 0 {
-		msg, _ := result["msg"].(string)
-		return "", output.ErrAPI(larkCode, fmt.Sprintf("upload failed: [%d] %s", larkCode, msg), result["error"])
+	return finishDriveFileUpload(runtime, session.UploadID, uploadedBlocks)
+}
+
+func prepareDriveFileUpload(runtime *common.RuntimeContext, fileName, folderToken string, fileSize int) (driveMultipartUploadSession, error) {
+	data, err := runtime.CallAPI("POST", "/open-apis/drive/v1/files/upload_prepare", nil, map[string]interface{}{
+		"file_name":   fileName,
+		"parent_type": "explorer",
+		"parent_node": folderToken,
+		"size":        fileSize,
+	})
+	if err != nil {
+		return driveMultipartUploadSession{}, err
 	}
 
-	data, _ := result["data"].(map[string]interface{})
-	fileToken, _ := data["file_token"].(string)
-	if fileToken == "" {
-		return "", output.Errorf(output.ExitAPI, "api_error", "upload failed: no file_token returned")
+	session := driveMultipartUploadSession{
+		UploadID:  common.GetString(data, "upload_id"),
+		BlockSize: int(common.GetFloat(data, "block_size")),
+		BlockNum:  int(common.GetFloat(data, "block_num")),
 	}
-	return fileToken, nil
+	if session.UploadID == "" {
+		return driveMultipartUploadSession{}, output.Errorf(output.ExitAPI, "api_error", "upload prepare failed: no upload_id returned")
+	}
+	if session.BlockSize <= 0 {
+		return driveMultipartUploadSession{}, output.Errorf(output.ExitAPI, "api_error", "upload prepare failed: invalid block_size returned")
+	}
+	if session.BlockNum <= 0 {
+		return driveMultipartUploadSession{}, output.Errorf(output.ExitAPI, "api_error", "upload prepare failed: invalid block_num returned")
+	}
+	return session, nil
+}
+
+func uploadDriveFilePart(runtime *common.RuntimeContext, uploadID string, seq int, chunk []byte) error {
+	fd := larkcore.NewFormdata()
+	fd.AddField("upload_id", uploadID)
+	fd.AddField("seq", seq)
+	fd.AddField("size", len(chunk))
+	fd.AddFile("file", bytes.NewReader(chunk))
+
+	apiResp, err := runtime.DoAPI(&larkcore.ApiReq{
+		HttpMethod: http.MethodPost,
+		ApiPath:    "/open-apis/drive/v1/files/upload_part",
+		Body:       fd,
+	}, larkcore.WithFileUpload())
+	if err != nil {
+		return wrapDriveUploadRequestError(err, "upload part failed")
+	}
+
+	_, err = parseDriveUploadResponse(apiResp, "upload part failed")
+	return err
+}
+
+func finishDriveFileUpload(runtime *common.RuntimeContext, uploadID string, blockNum int) (string, error) {
+	data, err := runtime.CallAPI("POST", "/open-apis/drive/v1/files/upload_finish", nil, map[string]interface{}{
+		"upload_id": uploadID,
+		"block_num": blockNum,
+	})
+	if err != nil {
+		return "", err
+	}
+	return extractDriveUploadFileToken(data, "upload finish failed")
 }
